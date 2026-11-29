@@ -1172,12 +1172,12 @@ export default {
     browser: {
       title: '分区里的文件',
       check: '选择 {name}',
-      checkInherited: '所在的文件夹已勾选，会一起复制；要单独取消，先取消文件夹',
+      checkInherited: '随所在的文件夹一起复制；点一下可以单独取消',
       nameUncertain: '名字不完整：删除时丢了首字母',
       contextDir: '未删除的文件夹：只勾了「已删除」时也列出它，展开能看到里面删除的文件',
       orphans: '找不到原目录的文件',
       fromLog: '来自日志',
-      hint: '单击文件夹展开或收起，单击文件查看详情，双击文件用默认程序打开；方向键移动，空格勾选。勾选的文件夹只另存当前显示出来的内容。',
+      hint: '单击文件夹展开或收起，单击文件查看详情，双击文件用默认程序打开；方向键移动，空格勾选。勾选的文件夹只另存当前显示出来的内容，里面的项可以单独取消。',
       status: {
         loading: '正在读取…',
         more: '还有 {count} 项，正在加载…',
@@ -1277,6 +1277,7 @@ export default {
       status: {
         starting: '正在启动复制…',
         running: '已复制 {done} / {total}（{percent}%），{count} 个文件',
+        expanding: '正在列出要复制的内容：已看过 {folders} 个文件夹，找到 {files} 个文件…',
         scanning: '正在扫描主文件表（MFT），找出文件夹里已删除的文件（{percent}%）…',
         scanningFree: '正在读空闲空间，找原文件夹已不在的文件（{percent}%）…',
         scanningLog: '正在读日志（$LogFile），找回主文件表（MFT）里已找不到的已删除文件（{percent}%）…',

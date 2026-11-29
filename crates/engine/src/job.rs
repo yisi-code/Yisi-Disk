@@ -97,7 +97,8 @@ pub struct JobContext {
 pub struct ProgressSender {
     id: String,
     outbox: Arc<Outbox>,
-    last: Mutex<Option<Instant>>,
+    /// 上次发出的时刻与阶段
+    last: Mutex<Option<(Instant, Option<String>)>>,
 }
 
 impl ProgressSender {
@@ -109,15 +110,18 @@ impl ProgressSender {
         }
     }
 
-    /// 距上次不足 [`PROGRESS_INTERVAL`] 时丢弃，但完成那一次（`done == total`）总会发出。
+    /// 距上次不足 [`PROGRESS_INTERVAL`] 时丢弃，但完成那一次（`done == total`）与换了阶段的第一次总会发出——
+    /// 换阶段那次丢了，界面会一直停在上一个阶段的文字上（复制展开完文件夹、建空目录期间曾停在「正在列出」）。
     pub fn send(&self, stage: Option<&str>, done: u64, total: u64) {
         let now = Instant::now();
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let due = last.is_none_or(|sent| now.duration_since(sent) >= PROGRESS_INTERVAL);
+        let due = last.as_ref().is_none_or(|(sent, sent_stage)| {
+            now.duration_since(*sent) >= PROGRESS_INTERVAL || sent_stage.as_deref() != stage
+        });
         if !due && done != total {
             return;
         }
-        *last = Some(now);
+        *last = Some((now, stage.map(str::to_owned)));
         self.outbox.notify(
             PROGRESS,
             Progress {
@@ -449,5 +453,27 @@ mod tests {
         assert_eq!(progress.first(), Some(&1));
         assert_eq!(progress.last(), Some(&1000));
         assert!(progress.len() < 20, "节流后仍有 {} 条进度", progress.len());
+    }
+
+    #[test]
+    fn a_new_stage_is_always_sent() {
+        let messages = run_to_end(|context| {
+            context.stage_progress("expand", 1, 0);
+            context.stage_progress("expand", 2, 0);
+            context.progress(0, 100);
+            context.progress(1, 100);
+            Ok(JobOutcome::Completed(Value::Null))
+        });
+        let progress: Vec<(Option<String>, u64)> = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Notification(notification) if notification.method == PROGRESS => Some((
+                    notification.params["stage"].as_str().map(str::to_owned),
+                    notification.params["done"].as_u64().unwrap_or_default(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress, [(Some("expand".to_owned()), 1), (None, 0)]);
     }
 }

@@ -3,8 +3,9 @@
 //! NTFS 分区上选了目录时，先扫一遍 MFT，目录里已删除的项才能一起复制；选了「找不到原目录的文件」这个虚拟目录时，
 //! FAT / exFAT 也先扫一遍空闲簇。
 //! 复制出的文件带上卷上记的修改时间（目录不带：往里写文件时系统会改它）。
+//! 勾选的文件夹里单独取消的项（[`Excluded`]）展开时跳过。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_PLANNED: usize = 1_000_000;
 /// Windows 一级名字最多 255 个 UTF-16 单元。
 const MAX_NAME_UNITS: usize = 255;
+/// 展开勾选的文件夹时进度里的阶段名：`done` 是已列出的文件夹数，`total` 是已找到的文件数（都只增不减，不是总量）。
+pub const STAGE_EXPAND: &str = "expand";
 
 /// 要复制的一项：文件的定位信息，以及输出目录下的相对路径（一级一项，未清洗）；`hidden` 是带隐藏或系统属性
 /// （展开文件夹时从目录里取；勾选的项不看它）。
@@ -34,17 +37,33 @@ pub struct Planned {
     pub hidden: bool,
 }
 
-/// 复制勾选的项。`filter` 给出时，勾选的文件夹只复制在这种显示条件下列出的内容（与目录树显示的一致）。
+/// 勾选的文件夹里单独取消的项：路径（从分区根算起，与 [`Planned::path`] 同一套）与定位信息都对上才跳过——
+/// 同一目录里可能有同名的已删除项与现存项，只比路径会把两个都跳过；FAT 上的空文件首簇都是 0，只比定位信息也会误伤。
+#[derive(Default)]
+pub struct Excluded(HashMap<Vec<String>, Vec<FileRef>>);
+
+impl Excluded {
+    pub fn insert(&mut self, path: Vec<String>, file: FileRef) {
+        self.0.entry(path).or_default().push(file);
+    }
+
+    fn contains(&self, path: &[String], file: &FileRef) -> bool {
+        self.0.get(path).is_some_and(|files| files.contains(file))
+    }
+}
+
+/// 复制勾选的项。`filter` 给出时，勾选的文件夹只复制在这种显示条件下列出的内容（与目录树显示的一致）；
+/// `excluded` 里的项连同里面的内容不复制。
 pub fn run(
     volume: &Volume,
     items: Vec<Planned>,
+    excluded: &Excluded,
     filter: Option<ShowFilter>,
     output_dir: &Path,
     context: &JobContext,
 ) -> Result<JobOutcome, String> {
     let started = Instant::now();
     let reporter = Reporter::new(context);
-    let mut failed = 0u64;
 
     // NTFS 目录里的已删除项要扫过 MFT 才列得出；「找不到原目录的文件」这个虚拟目录要扫过才有内容
     // （FAT / exFAT 要读一遍空闲簇；里面的各个文件夹本身不靠扫描，直接打得开）
@@ -62,33 +81,31 @@ pub fn run(
         }
     }
 
-    // 先展开目录，算出总字节数，进度才有意义
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
+    // 先展开目录，算出总字节数，进度才有意义；展开期间按已列出的文件夹报进度（STAGE_EXPAND）
+    let mut expander = Expander {
+        volume,
+        filter,
+        excluded,
+        context,
+        reporter: &reporter,
+        files: Vec::new(),
+        dirs: Vec::new(),
+        listed: 0,
+        failed: 0,
+    };
     for item in items {
-        expand(
-            volume,
-            item,
-            0,
-            filter,
-            &mut files,
-            &mut dirs,
-            &mut |path, message| {
-                failed += 1;
-                reporter.push(CopiedFile {
-                    path,
-                    size: 0,
-                    error: Some(message),
-                    all_zero: false,
-                    offset: None,
-                });
-            },
-        );
+        expander.expand(item, 0);
         if context.is_cancelled() {
             reporter.flush();
             return Ok(JobOutcome::Cancelled);
         }
     }
+    let Expander {
+        files,
+        dirs,
+        mut failed,
+        ..
+    } = expander;
     let total: u64 = files.iter().map(|item| item.file.size).sum();
     let mut done = 0u64;
     context.progress(0, total);
@@ -160,80 +177,106 @@ pub fn run(
         .map_err(|error| format!("无法编码复制结果：{error}"))
 }
 
-/// 把一项展开成要复制的文件和要建的目录；列不出的目录经 `fail` 报告。勾选的项（`depth` 为 0）本身照样复制；
-/// 给了 `filter` 时，文件夹里只收这种显示条件下列出的项，按与目录树同一条规则（[`shown`]）只算这一种勾选：
-/// 文件看自身；文件夹带隐藏属性又没勾「隐藏」的不进去，其余的里面收了东西、或本来就空且自身状态被勾选才建。
-/// 返回这一项在这种勾选下列不列（收了没有）。
-fn expand(
-    volume: &Volume,
-    item: Planned,
-    depth: usize,
+/// 展开勾选的项：攒下要复制的文件和要建的目录，列不出的目录记为失败并报告，每列出一个文件夹报一次进度。
+struct Expander<'a> {
+    volume: &'a Volume,
     filter: Option<ShowFilter>,
-    files: &mut Vec<Planned>,
-    dirs: &mut Vec<Vec<String>>,
-    fail: &mut dyn FnMut(String, String),
-) -> bool {
-    let shown = |mask: u8| filter.is_none_or(|filter| shown::shown_by(mask, filter));
-    let hidden = item.hidden;
-    if files.len() + dirs.len() >= MAX_PLANNED {
-        return false;
-    }
-    if !item.file.is_dir {
-        if depth > 0 && !shown(shown::own_mask(item.file.deleted, hidden)) {
+    excluded: &'a Excluded,
+    context: &'a JobContext,
+    reporter: &'a Reporter<'a>,
+    files: Vec<Planned>,
+    dirs: Vec<Vec<String>>,
+    /// 已列出的文件夹数
+    listed: u64,
+    failed: u64,
+}
+
+impl Expander<'_> {
+    /// 把一项展开成要复制的文件和要建的目录。勾选的项（`depth` 为 0）本身照样复制；里面单独取消的项（[`Excluded`]）
+    /// 连同其中的内容跳过；给了 `filter` 时，文件夹里只收这种显示条件下列出的项，按与目录树同一条规则（[`shown`]）
+    /// 只算这一种勾选：文件看自身；文件夹带隐藏属性又没勾「隐藏」的不进去，其余的里面收了东西、或本来就空且自身状态
+    /// 被勾选才建。返回这一项在这种勾选下列不列（收了没有）。取消后不再往下列，由调用方收尾。
+    fn expand(&mut self, item: Planned, depth: usize) -> bool {
+        let filter = self.filter;
+        let shown = |mask: u8| filter.is_none_or(|filter| shown::shown_by(mask, filter));
+        let hidden = item.hidden;
+        if self.files.len() + self.dirs.len() >= MAX_PLANNED || self.context.is_cancelled() {
             return false;
         }
-        files.push(item);
-        return true;
-    }
-    if depth > 0 && filter.is_some_and(|filter| shown::blocked_by(hidden, filter)) {
-        return false;
-    }
-    if depth >= MAX_DEPTH {
-        fail(item.path.join("/"), "目录层级太深，没有展开".to_owned());
-        return false;
-    }
-    let listing = match volume.list(&item.file) {
-        Ok(listing) => listing,
-        Err(error) => {
-            fail(
-                item.path.join("/"),
-                format!("列不出目录：{}", error_chain(&error)),
-            );
+        if depth > 0 && self.excluded.contains(&item.path, &item.file) {
             return false;
         }
-    };
-    // 先占位：复制时按这个顺序建目录、给重名的编号；这一层最后不收时再去掉
-    let slot = dirs.len();
-    dirs.push(item.path.clone());
-    let is_empty = listing.entries.is_empty();
-    let mut kept_any = false;
-    for entry in listing.entries {
-        let mut path = item.path.clone();
-        path.push(entry.name);
-        let planned = Planned {
-            hidden: entry.attributes.hidden || entry.attributes.system,
-            file: entry.file,
-            path,
+        if !item.file.is_dir {
+            if depth > 0 && !shown(shown::own_mask(item.file.deleted, hidden)) {
+                return false;
+            }
+            self.files.push(item);
+            return true;
+        }
+        if depth > 0 && filter.is_some_and(|filter| shown::blocked_by(hidden, filter)) {
+            return false;
+        }
+        if depth >= MAX_DEPTH {
+            self.fail(item.path.join("/"), "目录层级太深，没有展开".to_owned());
+            return false;
+        }
+        let listing = match self.volume.list(&item.file) {
+            Ok(listing) => listing,
+            Err(error) => {
+                self.fail(
+                    item.path.join("/"),
+                    format!("列不出目录：{}", error_chain(&error)),
+                );
+                return false;
+            }
         };
-        kept_any |= expand(volume, planned, depth + 1, filter, files, dirs, fail);
+        self.listed += 1;
+        self.context
+            .stage_progress(STAGE_EXPAND, self.listed, self.files.len() as u64);
+        // 先占位：复制时按这个顺序建目录、给重名的编号；这一层最后不收时再去掉
+        let slot = self.dirs.len();
+        self.dirs.push(item.path.clone());
+        let is_empty = listing.entries.is_empty();
+        let mut kept_any = false;
+        for entry in listing.entries {
+            let mut path = item.path.clone();
+            path.push(entry.name);
+            let planned = Planned {
+                hidden: entry.attributes.hidden || entry.attributes.system,
+                file: entry.file,
+                path,
+            };
+            kept_any |= self.expand(planned, depth + 1);
+        }
+        // 收了的子项只代表当前这一种勾选，换算成这一位交给同一条文件夹规则
+        let children = match filter {
+            Some(filter) if kept_any => 1 << filter.index(),
+            _ => 0,
+        };
+        let keep = depth == 0
+            || filter.is_none()
+            || shown(shown::dir_mask(
+                item.file.deleted,
+                hidden,
+                children,
+                is_empty,
+            ));
+        if !keep {
+            self.dirs.truncate(slot);
+        }
+        keep
     }
-    // 收了的子项只代表当前这一种勾选，换算成这一位交给同一条文件夹规则
-    let children = match filter {
-        Some(filter) if kept_any => 1 << filter.index(),
-        _ => 0,
-    };
-    let keep = depth == 0
-        || filter.is_none()
-        || shown(shown::dir_mask(
-            item.file.deleted,
-            hidden,
-            children,
-            is_empty,
-        ));
-    if !keep {
-        dirs.truncate(slot);
+
+    fn fail(&mut self, path: String, message: String) {
+        self.failed += 1;
+        self.reporter.push(CopiedFile {
+            path,
+            size: 0,
+            error: Some(message),
+            all_zero: false,
+            offset: None,
+        });
     }
-    keep
 }
 
 enum CopyResult {

@@ -609,7 +609,7 @@ export type JobEvent<TResult = unknown> =
   | {
       jobId: string
       kind: 'progress'
-      /** stage：任务里的哪个阶段，只有一个阶段的任务不给；浏览与复制是 scanMft、scanLog 或 scanFree，文件系统检查见 FsCheckReport */
+      /** stage：任务里的哪个阶段，只有一个阶段的任务不给；浏览与复制是 scanMft、scanLog 或 scanFree，复制另有 expand（见 startCopy），文件系统检查见 FsCheckReport */
       data: { done: number; total: number; stage?: string }
     }
   | { jobId: string; kind: 'found'; data: { files: FoundFile[] } }
@@ -956,22 +956,31 @@ export function openBrowseRange(
 /**
  * 把浏览中选中的项复制到 outputDir 下新建的子目录里（另存为）。源为物理磁盘时，
  * 输出目录在源盘上（或无法确认不在）会返回 outputOnSource。
- * outputDir 为 null 时是为打开而复制：宿主存到程序文件夹下 data 里的 open-cache 并在后台清掉以前的副本
- */
-/**
- * 复制分区里的项。`filter` 是目录树当前的显示条件：勾选的文件夹只复制在这种条件下列出的内容（与看到的一致）；
- * 不给时复制文件夹里的全部
+ * outputDir 为 null 时是为打开而复制：宿主存到程序文件夹下 data 里的 open-cache 并在后台清掉以前的副本。
+ * `exclude` 是勾选的文件夹里单独取消的项（路径从分区根算起），连同里面的内容不复制。
+ * `filter` 是目录树当前的显示条件：勾选的文件夹只复制在这种条件下列出的内容（与看到的一致）；不给时复制文件夹里的全部。
+ * 复制前展开勾选的文件夹时进度的 stage 为 expand：done 是已列出的文件夹数，total 是已找到的文件数
  */
 export function startCopy(
   jobId: string,
   target: JobTarget,
   partition: PartitionRef,
   items: CopyItem[],
+  exclude: CopyItem[],
   outputDir: string | null,
   boot: BootCopy = 'primary',
   filter?: FileFilter,
 ): Promise<void> {
-  return invoke<void>('job_start_copy', { jobId, target, partition, items, outputDir, boot, filter })
+  return invoke<void>('job_start_copy', {
+    jobId,
+    target,
+    partition,
+    items,
+    exclude,
+    outputDir,
+    boot,
+    filter,
+  })
 }
 
 /**

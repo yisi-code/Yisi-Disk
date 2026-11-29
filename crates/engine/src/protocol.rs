@@ -273,7 +273,8 @@ pub struct Progress {
     pub total: u64,
     /// 任务里的哪个阶段；只有一个阶段的任务不给。浏览与复制是 `scanMft`（扫描 MFT，单位是字节）、
     /// `scanLog`（NTFS 扫完 MFT 后读 `$LogFile`，单位是字节，进度从 0 重新算）或
-    /// `scanFree`（FAT / exFAT 读空闲簇，单位是字节），
+    /// `scanFree`（FAT / exFAT 读空闲簇，单位是字节）；复制在扫描之后、复制之前还有 `expand`（展开勾选的文件夹：
+    /// `done` 是已列出的文件夹数，`total` 是已找到的文件数，都只增不减、不是总量，算不出百分比），
     /// 制作镜像是轮次，文件系统检查见 [`FsCheckReport`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -814,6 +815,10 @@ pub struct CopyParams {
     /// 浏览时得到的分区编号、偏移与长度；引擎重新读分区表核对，对不上就拒绝。
     pub partition: PartitionRef,
     pub items: Vec<CopyItem>,
+    /// 勾选的文件夹里单独取消的项：展开时跳过它们（是文件夹时连同里面的内容）。`path` 从分区根算起、与目录树一致，
+    /// 路径与定位信息都对上才算。不给时为空。
+    #[serde(default)]
+    pub exclude: Vec<CopyItem>,
     /// 在这个目录下新建 `restored-<任务 ID 前 8 位>` 子目录存放结果。
     pub output_dir: String,
     /// 按哪一份引导扇区打开分区，与浏览时一致；不给时用主引导扇区。

@@ -3494,4 +3494,66 @@ fn folders_are_listed_by_their_contents_and_saved_as_shown() {
         names(&everything),
         ["A.TXT", "INNERDEL", "INNERHID", "b file.txt"]
     );
+
+    // 勾选 OUTER 后单独取消 A.TXT 与 INNERDEL：这两项（INNERDEL 连同里面的内容）不复制。
+    // 路径对上、定位信息对不上的，或定位信息对上、路径对不上的，都不算
+    let mut browser = Engine::start();
+    browser
+        .call(BROWSE_OPEN, json!({"jobId": "shown-2", "source": source}))
+        .unwrap();
+    let outer_page: FileListPage = serde_json::from_value(
+        browser
+            .call(
+                LIST_FILES,
+                json!({"jobId": "shown-2", "partition": partition.number, "dir": outer_token,
+                       "offset": 0, "limit": 1000}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    browser.call(CANCEL, json!({"jobId": "shown-2"})).unwrap();
+    browser.notifications_until(CANCELLED);
+    assert!(browser.wait_exit().success());
+    let token = |name: &str| {
+        outer_page
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("OUTER 里没有 {name}"))
+            .file
+            .clone()
+    };
+    let target = dir.join("excl");
+    std::fs::create_dir_all(&target).unwrap();
+    let mut copier = Engine::start();
+    let started = copier
+        .call(
+            COPY_FILES,
+            json!({"jobId": "excl", "source": source, "outputDir": target,
+                   "partition": {"number": partition.number, "offset": partition.offset, "length": partition.length},
+                   "items": [{"file": outer_token, "path": ["OUTER"]}],
+                   "exclude": [
+                       {"file": token("A.TXT"), "path": ["OUTER", "A.TXT"]},
+                       {"file": token("INNERDEL"), "path": ["OUTER", "INNERDEL"]},
+                       {"file": token("INNERHID"), "path": ["OTHER", "INNERHID"]},
+                       {"file": token("A.TXT"), "path": ["OUTER", "b file.txt"]},
+                   ]}),
+        )
+        .unwrap();
+    let output = PathBuf::from(started["outputDir"].as_str().unwrap());
+    let notifications = copier.notifications_until(COMPLETED);
+    assert!(copier.wait_exit().success());
+    assert_eq!(names(&output.join("OUTER")), ["INNERHID", "b file.txt"]);
+    // 展开时按已列出的文件夹报进度：第一次是列完 OUTER，还没找到文件
+    let expanding: Vec<(u64, u64)> = notifications
+        .iter()
+        .filter(|(method, params)| method == PROGRESS && params["stage"] == "expand")
+        .map(|(_, params)| {
+            (
+                params["done"].as_u64().unwrap(),
+                params["total"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(expanding.first(), Some(&(1, 0)), "{expanding:?}");
 }

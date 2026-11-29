@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, useId, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useEntryAttributes } from '../composables/useEntryAttributes'
 import { useHostErrorText } from '../composables/useHostErrorText'
@@ -69,8 +69,12 @@ const props = defineProps<{
   reloadKey?: number
 }>()
 const selected = defineModel<TreeItem | null>('selected', { required: true })
-/** 勾选要复制的项，键是行的标识 */
+/**
+ * 勾选要复制的项，键是行的标识。勾选文件夹时里面的项跟着勾上、不单独记；与所在文件夹不同的才记：
+ * 勾选的文件夹里单独取消的记在 `excluded`，取消的文件夹里又单独勾上的记在 `checked`
+ */
 const checked = defineModel<Map<string, TreeItem>>('checked', { required: true })
+const excluded = defineModel<Map<string, TreeItem>>('excluded', { required: true })
 const emit = defineEmits<{
   open: [item: TreeItem]
   /** 定位到 revealPath 时，第一级没找到的名字（找到了为 null） */
@@ -145,6 +149,29 @@ watch(
     }
   },
   { immediate: true },
+)
+
+// 筛选后看不见的项不再算作勾选，「另存为（N 项）」只数看得见的；随之不起作用的单独取消也去掉（从上往下逐级看）
+watch(
+  () => props.filter,
+  (filter) => {
+    const nextChecked = new Map(
+      [...checked.value].filter(([, item]) => isShownBy(filter, item.entry)),
+    )
+    if (nextChecked.size === checked.value.size) {
+      return
+    }
+    const nextExcluded = new Map(excluded.value)
+    const ids = [...nextExcluded.keys()].sort((a, b) => a.length - b.length)
+    for (const id of ids) {
+      if (!checkedIn(nextChecked, nextExcluded, parentOf(id))) {
+        nextExcluded.delete(id)
+      }
+    }
+    checked.value = nextChecked
+    excluded.value = nextExcluded
+  },
+  { deep: true },
 )
 
 // 「还有更多」的行滚进视野就接着加载下一页
@@ -373,36 +400,48 @@ function handleRowDoubleClick(row: TreeRow) {
   }
 }
 
-/** 上级文件夹已勾选：它会连同文件夹一起复制，勾选框显示为已勾选、不能单独取消 */
-function isCoveredByParent(id: string): boolean {
-  for (let end = id.lastIndexOf('/'); end > 0; end = id.lastIndexOf('/', end - 1)) {
-    if (checked.value.has(id.slice(0, end))) {
-      return true
-    }
-  }
-  return false
+/** 这一行勾没勾：随所在的文件夹一起勾上的项照样算勾上 */
+function isChecked(id: string): boolean {
+  return checkedIn(checked.value, excluded.value, id)
 }
 
-/** 上级已勾选的项点了不变：拦下浏览器自己的切换，勾选框保持已勾选 */
-function handleCheckClick(event: MouseEvent, row: EntryRow) {
-  if (isCoveredByParent(row.id)) {
-    event.preventDefault()
-    return
-  }
+/** 里面有单独勾选或取消的项：勾选框显示为部分勾选 */
+function isPartial(id: string): boolean {
+  return hasChoiceBelow(checked.value, id) || hasChoiceBelow(excluded.value, id)
+}
+
+/** 随所在的文件夹一起勾上、自己没单独选过的项：提示可以单独取消 */
+function checkTitle(row: EntryRow): string | undefined {
+  return !checked.value.has(row.id) && isChecked(row.id)
+    ? t('partitionFiles.browser.checkInherited')
+    : undefined
+}
+
+/**
+ * 点勾选框：勾选状态由这里定，点完把勾选框改回与状态一致——浏览器自己已经切换过一次，
+ * 状态没变（例如部分勾选的文件夹点了变全选）时 Vue 不会再去改它
+ */
+async function handleCheckClick(event: MouseEvent, row: EntryRow) {
   toggleChecked(row)
+  await nextTick()
+  const box = event.target as HTMLInputElement
+  box.checked = isChecked(row.id)
+  box.indeterminate = isPartial(row.id)
 }
 
+/**
+ * 切换一项：部分勾选的变成全选，其余的反过来；里面原来单独选过的都不再算，跟着它走。
+ * 与所在文件夹一致时不单独记，勾选的文件夹里单独取消的记进 excluded
+ */
 function toggleChecked(row: EntryRow) {
-  if (isCoveredByParent(row.id)) {
-    return
+  const target = isPartial(row.id) || !isChecked(row.id)
+  const nextChecked = withoutSubtree(checked.value, row.id)
+  const nextExcluded = withoutSubtree(excluded.value, row.id)
+  if (target !== checkedIn(nextChecked, nextExcluded, parentOf(row.id))) {
+    ;(target ? nextChecked : nextExcluded).set(row.id, toItem(row))
   }
-  const next = new Map(checked.value)
-  if (next.has(row.id)) {
-    next.delete(row.id)
-  } else {
-    next.set(row.id, toItem(row))
-  }
-  checked.value = next
+  checked.value = nextChecked
+  excluded.value = nextExcluded
 }
 
 function handleKeydown(event: KeyboardEvent) {
@@ -478,6 +517,44 @@ function entryBadge(entry: FsEntry): string | null {
     : t(`partitionFiles.state.${entry.state}`)
 }
 
+/** 按 `included`、`left` 两份单独的选择，自己或最近一级选过的上级说了算；都没选过就是没勾 */
+function checkedIn(
+  included: Map<string, TreeItem>,
+  left: Map<string, TreeItem>,
+  id: string,
+): boolean {
+  for (let end = id.length; end > 0; end = id.lastIndexOf('/', end - 1)) {
+    const key = id.slice(0, end)
+    if (included.has(key)) {
+      return true
+    }
+    if (left.has(key)) {
+      return false
+    }
+  }
+  return false
+}
+
+function parentOf(id: string): string {
+  return id.slice(0, id.lastIndexOf('/'))
+}
+
+function hasChoiceBelow(choices: Map<string, TreeItem>, id: string): boolean {
+  const prefix = `${id}/`
+  for (const key of choices.keys()) {
+    if (key.startsWith(prefix)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 去掉这一项和它里面的全部单独选择，返回新的 Map */
+function withoutSubtree(choices: Map<string, TreeItem>, id: string): Map<string, TreeItem> {
+  const prefix = `${id}/`
+  return new Map([...choices].filter(([key]) => key !== id && !key.startsWith(prefix)))
+}
+
 /** 虚拟目录的名字由界面给出；复制时它也是输出目录里的文件夹名 */
 function withShownName(entry: FsEntry): FsEntry {
   return entry.virtualDir === 'orphans' ? { ...entry, name: t('partitionFiles.browser.orphans') } : entry
@@ -537,9 +614,9 @@ function withShownName(entry: FsEntry): FsEntry {
               class="tree-list__check"
               type="checkbox"
               tabindex="-1"
-              :checked="checked.has(row.id) || isCoveredByParent(row.id)"
-              :aria-disabled="isCoveredByParent(row.id) || undefined"
-              :title="isCoveredByParent(row.id) ? t('partitionFiles.browser.checkInherited') : undefined"
+              :checked="isChecked(row.id)"
+              :indeterminate="isPartial(row.id)"
+              :title="checkTitle(row)"
               :aria-label="t('partitionFiles.browser.check', { name: row.entry.name })"
               @click.stop="handleCheckClick($event, row)"
             />
@@ -602,12 +679,6 @@ function withShownName(entry: FsEntry): FsEntry {
 /* 这一列的右边距；其余几何在 wizard.css 的 tree-list__row 里 */
 .tree-list__row {
   padding-right: var(--space-sm);
-}
-
-/* 随上级文件夹一起复制：仍是已勾选的样子，只是淡一些、点了不变 */
-.tree-list__check[aria-disabled='true'] {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .fs-browser__name--dir {

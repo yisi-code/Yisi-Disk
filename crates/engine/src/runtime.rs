@@ -12,12 +12,12 @@ use serde_json::{Value, json};
 use yisi_carve::{DirectorySink, ScanOnlySink, Sink};
 use yisi_engine::protocol::{
     self, BROWSE_OPEN, BrowseParams, CANCEL, CANCEL_SCAN, CAPABILITIES, CARVE_EXTRACT, CARVE_START,
-    COPY_FILES, Capabilities, CarveParams, CarveStarted, CopyParams, CopyStarted, ExtractParams,
-    FS_CHECK, FsCheckParams, HEARTBEAT, HEARTBEAT_INTERVAL, IMAGE_CREATE, IMAGE_DESCRIBE,
-    IMAGE_INSPECT, IMAGE_RESUME, ImageDescribeParams, ImageInspectParams, ImageParams, JobRef,
-    LIST_DISKS, LIST_FILE_TYPES, LIST_FILES, ListFilesParams, PAUSE, PREVIEW_FILE, PREVIEW_FS_FILE,
-    PREVIEW_RANGE, PreviewFsParams, PreviewParams, PreviewRangeParams, READ_SCAN, RESUME,
-    ReadScanParams, SCAN_DELETED, ScanParams, Source,
+    COPY_FILES, Capabilities, CarveParams, CarveStarted, CopyItem, CopyParams, CopyStarted,
+    ExtractParams, FS_CHECK, FsCheckParams, HEARTBEAT, HEARTBEAT_INTERVAL, IMAGE_CREATE,
+    IMAGE_DESCRIBE, IMAGE_INSPECT, IMAGE_RESUME, ImageDescribeParams, ImageInspectParams,
+    ImageParams, JobRef, LIST_DISKS, LIST_FILE_TYPES, LIST_FILES, ListFilesParams, PAUSE,
+    PREVIEW_FILE, PREVIEW_FS_FILE, PREVIEW_RANGE, PreviewFsParams, PreviewParams,
+    PreviewRangeParams, READ_SCAN, RESUME, ReadScanParams, SCAN_DELETED, ScanParams, Source,
 };
 use yisi_engine::protocol::{
     DIAGNOSE_BOOT, DiagnoseBootParams, PLAN_BOOT_SECTOR, PLAN_FS_FIX, PLAN_MFT,
@@ -473,6 +473,7 @@ fn dispatch_now(
             state.ensure_idle()?;
             let params: CopyParams = request.params()?;
             let items = copy_items(&params)?;
+            let excluded = copy_excluded(&params)?;
             let filter = params.filter;
             let output_dir = Path::new(&params.output_dir)
                 .join(format!("restored-{}", short_id(&params.job_id)));
@@ -485,7 +486,7 @@ fn dispatch_now(
                 output_dir: output_dir.display().to_string(),
             };
             state.job = Some(start_job(params.job_id, outbox, events, move |context| {
-                copy_job::run(&volume, items, filter, &output_dir, context)
+                copy_job::run(&volume, items, &excluded, filter, &output_dir, context)
             }));
             to_result(&started)
         }
@@ -821,24 +822,51 @@ fn check_extract_items(registry: &Registry, params: &ExtractParams) -> Result<()
 
 /// 解码复制项的定位信息，限制数量与路径层级。
 fn copy_items(params: &CopyParams) -> Result<Vec<Planned>, ErrorObject> {
-    let invalid = |message: String| ErrorObject::new(error_code::INVALID_PARAMS, message);
     if params.items.is_empty() || params.items.len() > MAX_COPY_ITEMS {
-        return Err(invalid(format!("复制项应为 1 到 {MAX_COPY_ITEMS} 个")));
+        return Err(ErrorObject::new(
+            error_code::INVALID_PARAMS,
+            format!("复制项应为 1 到 {MAX_COPY_ITEMS} 个"),
+        ));
     }
     params
         .items
         .iter()
         .map(|item| {
-            if item.path.is_empty() || item.path.len() > MAX_COPY_DEPTH {
-                return Err(invalid(format!("路径层级应为 1 到 {MAX_COPY_DEPTH} 级")));
-            }
+            let (file, path) = decode_copy_item(item)?;
             Ok(Planned {
-                file: browse::decode(&item.file)?,
-                path: item.path.clone(),
+                file,
+                path,
                 hidden: false,
             })
         })
         .collect()
+}
+
+/// 勾选的文件夹里单独取消的项，规则同 [`copy_items`]，可以没有。
+fn copy_excluded(params: &CopyParams) -> Result<copy_job::Excluded, ErrorObject> {
+    if params.exclude.len() > MAX_COPY_ITEMS {
+        return Err(ErrorObject::new(
+            error_code::INVALID_PARAMS,
+            format!("单独取消的项最多 {MAX_COPY_ITEMS} 个"),
+        ));
+    }
+    let mut excluded = copy_job::Excluded::default();
+    for item in &params.exclude {
+        let (file, path) = decode_copy_item(item)?;
+        excluded.insert(path, file);
+    }
+    Ok(excluded)
+}
+
+/// 一项的定位信息与路径（1 到 [`MAX_COPY_DEPTH`] 级）。
+fn decode_copy_item(item: &CopyItem) -> Result<(yisi_fs::FileRef, Vec<String>), ErrorObject> {
+    if item.path.is_empty() || item.path.len() > MAX_COPY_DEPTH {
+        return Err(ErrorObject::new(
+            error_code::INVALID_PARAMS,
+            format!("路径层级应为 1 到 {MAX_COPY_DEPTH} 级"),
+        ));
+    }
+    Ok((browse::decode(&item.file)?, item.path.clone()))
 }
 
 /// 核对浏览时看到的分区还在原处（[`browse::verify_partition`]），再按浏览时那一份引导扇区打开它上面的卷。

@@ -1187,12 +1187,12 @@ const enUS: typeof zhCN = {
     browser: {
       title: 'Files in the partition',
       check: 'Select {name}',
-      checkInherited: 'Its folder is selected, so it is copied too; to leave it out, clear the folder first',
+      checkInherited: 'Copied along with its folder; click to leave it out',
       nameUncertain: 'Incomplete name: the first letter was lost when it was deleted',
       contextDir: 'Folder that is not deleted: listed even when only "Deleted" is ticked; expand it to see the deleted files inside',
       orphans: 'Files without their folder',
       fromLog: 'From log',
-      hint: 'Click a folder to expand or collapse it, click a file to see its details, double-click a file to open it with its default app. Arrow keys move, Space selects. A ticked folder saves only what is currently shown inside it.',
+      hint: 'Click a folder to expand or collapse it, click a file to see its details, double-click a file to open it with its default app. Arrow keys move, Space selects. A ticked folder saves only what is currently shown inside it; items inside can be unticked one by one.',
       status: {
         loading: 'Reading…',
         more: '{count} more, loading…',
@@ -1292,6 +1292,7 @@ const enUS: typeof zhCN = {
       status: {
         starting: 'Starting the copy…',
         running: 'Copied {done} / {total} ({percent}%), {count} file | Copied {done} / {total} ({percent}%), {count} files',
+        expanding: 'Listing what to copy: {folders} folders looked through, {files} files found…',
         scanning: 'Scanning the Master File Table (MFT) for deleted files in the folders ({percent}%)…',
         scanningFree: 'Reading the free space for files whose folder is gone ({percent}%)…',
         scanningLog: 'Reading the log ($LogFile) for deleted files no longer in the Master File Table (MFT) ({percent}%)…',

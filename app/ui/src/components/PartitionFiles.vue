@@ -25,8 +25,8 @@ import {
   type PartitionInfo,
   type PartitionRef,
 } from '../services/host'
-import { isShownBy, type FileFilter } from '../utils/fileFilter'
-import { formatBytes, formatSeconds } from '../utils/format'
+import type { FileFilter } from '../utils/fileFilter'
+import { formatBytes, formatCount, formatSeconds } from '../utils/format'
 
 /**
  * 一个分区里的文件：左边目录树（勾选、按未删除 / 已删除 / 隐藏与系统文件筛选、另存为），右边详情与预览，下面是复制的进度与结果。
@@ -39,6 +39,8 @@ const MAX_LISTED_FAILURES = 20
 /** 为打开而复制时，宿主拒绝写程序文件夹下 data 里的 open-cache（例如程序就在源盘上），改请用户选保存位置 */
 const OPEN_COPY_REFUSED = ['outputOnSource', 'outputUnavailable']
 const FINISHED_STATUSES: string[] = ['completed', 'failed', 'cancelled']
+/** 复制前展开勾选的文件夹：进度的 done 是已列出的文件夹数、total 是已找到的文件数（引擎 copy_job::STAGE_EXPAND） */
+const STAGE_EXPAND = 'expand'
 
 const props = defineProps<{
   /** 浏览任务 */
@@ -62,7 +64,7 @@ const props = defineProps<{
 /** 复制进行中：父组件据此禁用返回、离开 */
 const isBusy = defineModel<boolean>('busy', { default: false })
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { formatHostError } = useHostErrorText()
 const copy = useCopy()
 
@@ -78,6 +80,8 @@ const fileFilter = ref<FileFilter>({
 const revealMissing = ref<string | null>(null)
 const selectedItem = ref<TreeItem | null>(null)
 const checkedItems = ref(new Map<string, TreeItem>())
+/** 勾选的文件夹里单独取消的项 */
+const excludedItems = ref(new Map<string, TreeItem>())
 const { dialogError, pickFolder } = useHostDialog()
 const fileActionError = ref<HostError | null>(null)
 const fileActionNote = ref<string | null>(null)
@@ -88,13 +92,9 @@ const openingItem = ref<TreeItem | null>(null)
 /** 当前的复制任务写的是程序文件夹下 data 里的 open-cache */
 const isOpenCacheCopy = ref(false)
 
-/** 勾选的项里，上级目录也被勾选的不再单列：目录本来就连同内容一起复制 */
-const copyItems = computed<CopyItem[]>(() => {
-  const ids = [...checkedItems.value.keys()]
-  return [...checkedItems.value.values()]
-    .filter((item) => !ids.some((other) => other !== item.id && item.id.startsWith(`${other}/`)))
-    .map((item) => ({ file: item.entry.file, path: item.path }))
-})
+/** 单独勾选的项（跟着所在文件夹勾上的不单记，见 FsBrowser 的 checked）；文件夹连同里面的内容一起复制 */
+const copyItems = computed<CopyItem[]>(() => [...checkedItems.value.values()].map(toCopyItem))
+const excludedCopyItems = computed<CopyItem[]>(() => [...excludedItems.value.values()].map(toCopyItem))
 
 /** 复制出来全是 0 的文件 */
 const zeroFiles = computed(() => copy.succeeded.value.filter((file) => file.allZero))
@@ -121,6 +121,12 @@ const copyStatusText = computed(() => {
       if (copy.stage.value === 'scanLog') {
         return t('partitionFiles.copy.status.scanningLog', { percent: copy.percent.value })
       }
+      if (copy.stage.value === STAGE_EXPAND) {
+        return t('partitionFiles.copy.status.expanding', {
+          folders: formatCount(copy.done.value, locale.value),
+          files: formatCount(copy.total.value, locale.value),
+        })
+      }
       return t('partitionFiles.copy.status.running', {
         ...copy.progressParams.value,
         count: copy.succeeded.value.length,
@@ -145,19 +151,8 @@ watch(
   () => {
     selectedItem.value = null
     checkedItems.value = new Map()
+    excludedItems.value = new Map()
   },
-)
-
-// 筛选后看不见的项不再算作勾选，「另存为（N 项）」只数看得见的
-watch(
-  fileFilter,
-  (filter) => {
-    const kept = [...checkedItems.value].filter(([, item]) => isShownBy(filter, item.entry))
-    if (kept.length !== checkedItems.value.size) {
-      checkedItems.value = new Map(kept)
-    }
-  },
-  { deep: true },
 )
 
 watch(selectedItem, () => {
@@ -229,7 +224,7 @@ async function handleSaveAs() {
   if (dir === null) {
     return
   }
-  await startCopy(copyItems.value, dir, 'saveAs')
+  await startCopy(copyItems.value, excludedCopyItems.value, dir, 'saveAs')
 }
 
 /** 双击文件或点「用默认程序打开」：先在 open-cache 里复制一份，复制好再交给系统打开 */
@@ -248,6 +243,7 @@ async function copyToOpen(item: TreeItem, dir: string | null) {
   openingItem.value = item
   await startCopy(
     [{ file: item.entry.file, path: [item.entry.name] }],
+    [],
     dir,
     dir === null ? 'open' : 'saveAs',
   )
@@ -257,7 +253,12 @@ async function copyToOpen(item: TreeItem, dir: string | null) {
   }
 }
 
-async function startCopy(items: CopyItem[], dir: string | null, purpose: 'saveAs' | 'open') {
+async function startCopy(
+  items: CopyItem[],
+  exclude: CopyItem[],
+  dir: string | null,
+  purpose: 'saveAs' | 'open',
+) {
   copyPurpose.value = purpose
   isOpenCacheCopy.value = dir === null
   const source = props.source
@@ -266,8 +267,12 @@ async function startCopy(items: CopyItem[], dir: string | null, purpose: 'saveAs
   // 勾选的文件夹只另存当前显示出来的内容，与目录树看到的一致
   const filter = { ...fileFilter.value }
   await copy.start((jobId) =>
-    startCopyJob(jobId, source, partitionRef, items, dir, boot, filter),
+    startCopyJob(jobId, source, partitionRef, items, exclude, dir, boot, filter),
   )
+}
+
+function toCopyItem(item: TreeItem): CopyItem {
+  return { file: item.entry.file, path: item.path }
 }
 
 async function revealOutput() {
@@ -290,6 +295,7 @@ async function revealOutput() {
     <FsBrowser
       v-model:selected="selectedItem"
       v-model:checked="checkedItems"
+      v-model:excluded="excludedItems"
       class="wizard__pane"
       :job-id="jobId"
       :partition="partition.number"
@@ -349,8 +355,13 @@ async function revealOutput() {
     </FsEntryDetails>
 
     <div v-if="isCopyStatusShown" class="wizard__job partition-files__wide" aria-live="polite">
+      <!-- 展开文件夹时还不知道总量：不给 value，显示为不确定的进度条 -->
       <progress
-        v-if="copyPurpose === 'saveAs'"
+        v-if="copyPurpose === 'saveAs' && copy.stage.value === STAGE_EXPAND"
+        class="wizard__progress"
+      ></progress>
+      <progress
+        v-else-if="copyPurpose === 'saveAs'"
         class="wizard__progress"
         :value="copy.done.value"
         :max="copy.total.value || 1"
