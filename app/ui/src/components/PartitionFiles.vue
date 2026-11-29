@@ -103,6 +103,9 @@ const canCopy = computed(
   () => copyItems.value.length > 0 && !copy.isBusy.value && props.canBrowse,
 )
 
+/** 停在展开勾选的文件夹这一步：进度的 done / total 是文件夹数与文件数，不能按字节画进度条 */
+const isExpanding = computed(() => copy.stage.value === STAGE_EXPAND)
+
 const copyStatusText = computed(() => {
   if (copyPurpose.value === 'open') {
     return t('common.preparing')
@@ -121,7 +124,7 @@ const copyStatusText = computed(() => {
       if (copy.stage.value === 'scanLog') {
         return t('partitionFiles.copy.status.scanningLog', { percent: copy.percent.value })
       }
-      if (copy.stage.value === STAGE_EXPAND) {
+      if (isExpanding.value) {
         return t('partitionFiles.copy.status.expanding', {
           folders: formatCount(copy.done.value, locale.value),
           files: formatCount(copy.total.value, locale.value),
@@ -355,13 +358,16 @@ async function revealOutput() {
     </FsEntryDetails>
 
     <div v-if="isCopyStatusShown" class="wizard__job partition-files__wide" aria-live="polite">
-      <!-- 展开文件夹时还不知道总量：不给 value，显示为不确定的进度条 -->
+      <!--
+        正在展开文件夹时还不知道总量：不给 value，显示为不确定的进度条；在这一步取消或出错时还没有进展，不显示进度条
+        （同制作镜像）。开始复制之后照常按字节画，结束后留着，看得出停在哪儿
+      -->
       <progress
-        v-if="copyPurpose === 'saveAs' && copy.stage.value === STAGE_EXPAND"
+        v-if="copyPurpose === 'saveAs' && isExpanding && copy.isBusy.value"
         class="wizard__progress"
       ></progress>
       <progress
-        v-else-if="copyPurpose === 'saveAs'"
+        v-else-if="copyPurpose === 'saveAs' && !isExpanding"
         class="wizard__progress"
         :value="copy.done.value"
         :max="copy.total.value || 1"

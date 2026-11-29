@@ -81,7 +81,9 @@ pub fn run(
         }
     }
 
-    // 先展开目录，算出总字节数，进度才有意义；展开期间按已列出的文件夹报进度（STAGE_EXPAND）
+    // 先展开目录，算出总字节数，进度才有意义；展开期间按已列出的文件夹报进度（STAGE_EXPAND）。
+    // 一开始先报一次：列第一个文件夹在慢盘上也要一会儿，界面不能停在「已复制 0 B / 0 B」
+    context.stage_progress(STAGE_EXPAND, 0, 0);
     let mut expander = Expander {
         volume,
         filter,
@@ -111,8 +113,12 @@ pub fn run(
     context.progress(0, total);
 
     let mut names = Names::default();
-    // 空目录也建出来
+    // 空目录也建出来；文件夹多时要一会儿（1 万个约 1.4 秒），中途也看取消
     for dir in &dirs {
+        if context.is_cancelled() {
+            reporter.flush();
+            return Ok(JobOutcome::Cancelled);
+        }
         let relative = names.directory(dir);
         fs::create_dir_all(output_dir.join(&relative)).map_err(|error| {
             format!("无法创建 {}：{error}", output_dir.join(&relative).display())

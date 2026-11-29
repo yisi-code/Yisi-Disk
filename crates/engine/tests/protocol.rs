@@ -3544,7 +3544,7 @@ fn folders_are_listed_by_their_contents_and_saved_as_shown() {
     let notifications = copier.notifications_until(COMPLETED);
     assert!(copier.wait_exit().success());
     assert_eq!(names(&output.join("OUTER")), ["INNERHID", "b file.txt"]);
-    // 展开时按已列出的文件夹报进度：第一次是列完 OUTER，还没找到文件
+    // 展开时报进度：开始展开先报一次 0 / 0（列第一个文件夹之前），之后按已列出的文件夹报
     let expanding: Vec<(u64, u64)> = notifications
         .iter()
         .filter(|(method, params)| method == PROGRESS && params["stage"] == "expand")
@@ -3555,5 +3555,5 @@ fn folders_are_listed_by_their_contents_and_saved_as_shown() {
             )
         })
         .collect();
-    assert_eq!(expanding.first(), Some(&(1, 0)), "{expanding:?}");
+    assert_eq!(expanding.first(), Some(&(0, 0)), "{expanding:?}");
 }
